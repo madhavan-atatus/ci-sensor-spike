@@ -1,0 +1,167 @@
+# CI runner sensor - Phase 0 spike.
+# Copy to .github/workflows/ci-sensor-phase0.yml in the test repository,
+# with workers/ci-sensor/spike/ at the same path. See the spike README.
+name: ci-sensor-phase0
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "workers/ci-sensor/spike/**"
+      - ".github/workflows/ci-sensor-phase0.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-sensor-phase0-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  SPIKE: workers/ci-sensor/spike
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: workers/ci-sensor/spike/probe/go.mod
+          cache: false
+      - name: Install BPF build tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq clang llvm libbpf-dev
+      - name: Build probe (BPF object once, Go for amd64 and arm64)
+        run: make -C "$SPIKE/probe" all-arch
+      - name: Unit tests
+        run: cd "$SPIKE/probe" && go test ./...
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: probe-bin
+          path: workers/ci-sensor/spike/probe/bin/
+          retention-days: 7
+
+  primitives:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, ubuntu-22.04]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: probe-bin
+          path: bin
+      - name: Kernel facts, program check, enforcement primitives
+        env:
+          RUNNER_LABEL: ${{ matrix.runner }}
+        run: |
+          chmod +x bin/*
+          case "$(uname -m)" in x86_64) P=bin/probe-amd64 ;; aarch64) P=bin/probe-arm64 ;; esac
+          mkdir -p results
+          sudo env SPIKE_RUNNER="$RUNNER_LABEL" ImageOS="${ImageOS:-}" ImageVersion="${ImageVersion:-}" \
+            python3 "$SPIKE/scripts/facts.py" results/facts.json
+          bash "$SPIKE/scripts/primitives.sh" "$P" results
+          sudo chown -R "$(id -u):$(id -g)" results
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: primitives-${{ matrix.runner }}
+          path: results/
+          retention-days: 14
+
+  dns:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, ubuntu-22.04]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: probe-bin
+          path: bin
+      - name: DNS redirect without restarts
+        run: |
+          chmod +x bin/*
+          case "$(uname -m)" in x86_64) P=bin/probe-amd64 ;; aarch64) P=bin/probe-arm64 ;; esac
+          bash "$SPIKE/scripts/dns.sh" "$P" results
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: dns-${{ matrix.runner }}
+          path: results/
+          retention-days: 14
+
+  overhead:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        workload: [node, go, docker]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: matrix.workload == 'go'
+        with:
+          go-version: stable
+          cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: probe-bin
+          path: bin
+      - name: Overhead, probe off and on alternately
+        env:
+          WORKLOAD: ${{ matrix.workload }}
+        run: |
+          chmod +x bin/*
+          case "$(uname -m)" in x86_64) P=bin/probe-amd64 ;; aarch64) P=bin/probe-arm64 ;; esac
+          bash "$SPIKE/scripts/overhead.sh" "$P" results "$WORKLOAD" 3
+          sudo chown -R "$(id -u):$(id -g)" results
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: overhead-${{ matrix.runner }}-${{ matrix.workload }}
+          path: results/
+          retention-days: 14
+
+  report:
+    needs: [primitives, dns, overhead]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: "*-ubuntu-*"
+          path: results
+      - name: Build report
+        run: |
+          python3 "$SPIKE/scripts/report.py" results REPORT.md > /dev/null
+          cat REPORT.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: phase0-report
+          path: REPORT.md
+          retention-days: 30
