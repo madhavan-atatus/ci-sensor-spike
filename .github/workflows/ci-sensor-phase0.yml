@@ -33,7 +33,12 @@ jobs:
           go-version-file: workers/ci-sensor/spike/probe/go.mod
           cache: false
       - name: Install BPF build tools
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq clang llvm libbpf-dev
+        # A third-party repo on the runner image (packages.microsoft.com) can
+        # fail apt-get update (403 on 2026-12-14); the Ubuntu archive still
+        # updates, so continue and let the install decide.
+        run: |
+          sudo apt-get update -qq || echo "::warning::apt-get update reported errors; continuing"
+          sudo apt-get install -y -qq clang llvm libbpf-dev
       - name: Build probe (BPF object once, Go for amd64 and arm64)
         run: make -C "$SPIKE/probe" all-arch
       - name: Unit tests
