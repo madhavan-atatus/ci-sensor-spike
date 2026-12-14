@@ -134,7 +134,7 @@ jobs:
         run: |
           chmod +x bin/*
           case "$(uname -m)" in x86_64) P=bin/probe-amd64 ;; aarch64) P=bin/probe-arm64 ;; esac
-          bash "$SPIKE/scripts/overhead.sh" "$P" results "$WORKLOAD" 3
+          bash "$SPIKE/scripts/overhead.sh" "$P" results "$WORKLOAD" 7
           sudo chown -R "$(id -u):$(id -g)" results
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()

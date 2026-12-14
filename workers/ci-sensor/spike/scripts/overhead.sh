@@ -5,7 +5,7 @@
 #
 # WORKLOAD is node (express: npm install + npm test), go (node_exporter:
 # go build ./... with a cold build cache) or docker (docker build --no-cache
-# of a small apt image). One untimed warm-up run, then REPEATS (default 3)
+# --network none of a local context: COPY, tar, 3000 execs, hashing). One untimed warm-up run, then REPEATS (default 3)
 # pairs of probe-off and probe-on runs on the same VM, alternating which
 # goes first, so runner-to-runner variance cancels out. The probe runs in
 # audit mode with full telemetry: exec, file, ptrace, signal, every connect.
@@ -32,14 +32,21 @@ go)
 	workload() { (cd "$WORK/app" && go clean -cache && go build ./...); }
 	;;
 docker)
+	# Network-free on purpose: the first run's apt-based build varied by 30%
+	# between probe-off runs alone, which hid any probe overhead. The base
+	# image is pulled before timing, the context is local, and RUN steps get
+	# no network at all.
+	docker pull -q ubuntu:24.04 > /dev/null || exit 1
 	mkdir -p "$WORK/img"
+	cp -r /usr/include "$WORK/img/payload"
 	cat > "$WORK/img/Dockerfile" <<'EOF'
 FROM ubuntu:24.04
-RUN apt-get update && apt-get install -y --no-install-recommends build-essential python3 curl \
-    && rm -rf /var/lib/apt/lists/*
-RUN gcc --version && python3 --version
+COPY payload /payload
+RUN cd /payload && tar -cf /tmp/p.tar . && mkdir /x && tar -xf /tmp/p.tar -C /x && rm /tmp/p.tar
+RUN i=0; while [ $i -lt 3000 ]; do /bin/true; i=$((i+1)); done
+RUN find /x -type f | head -4000 | xargs -n 64 sha256sum > /sums.txt && wc -l /sums.txt
 EOF
-	workload() { docker build --no-cache -q -t cisensor-spike-wl "$WORK/img"; }
+	workload() { docker build --network none --no-cache -q -t cisensor-spike-wl "$WORK/img"; }
 	;;
 *)
 	echo "unknown workload $WL" >&2
